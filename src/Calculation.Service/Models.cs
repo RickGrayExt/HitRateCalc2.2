@@ -16,15 +16,24 @@ namespace Calculation.Service.Models
         public DateTime GetOrderDateTime()
         {
             var dateStr = $"{OrderDate} {Time}";
-            if (DateTime.TryParseExact(dateStr, "dd/MM/yyyy HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var result))
-            {
-                return result;
-            }
             
-            // Try alternative formats
-            if (DateTime.TryParseExact(dateStr, "dd/MM/yyyy H:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.None, out result))
+            // Try multiple formats to handle various CSV formats
+            var formats = new[]
             {
-                return result;
+                "dd/MM/yyyy HH:mm:ss",
+                "dd/MM/yyyy H:mm:ss",
+                "MM/dd/yyyy HH:mm:ss", 
+                "MM/dd/yyyy H:mm:ss",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd H:mm:ss"
+            };
+
+            foreach (var format in formats)
+            {
+                if (DateTime.TryParseExact(dateStr, format, CultureInfo.InvariantCulture, DateTimeStyles.None, out var result))
+                {
+                    return result;
+                }
             }
             
             throw new FormatException($"Unable to parse date time: {dateStr}");
@@ -55,6 +64,11 @@ namespace Calculation.Service.Models
         
         public int TotalQuantity => OrderLines.Sum(ol => ol.Quantity);
         public List<string> UniqueSkus => OrderLines.Select(ol => ol.Sku).Distinct().ToList();
+        
+        // Group similar SKUs to optimize rack usage
+        public Dictionary<string, int> SkuQuantityMap => OrderLines
+            .GroupBy(ol => ol.Sku)
+            .ToDictionary(g => g.Key, g => g.Sum(ol => ol.Quantity));
     }
 
     public class OrderLine
@@ -72,6 +86,12 @@ namespace Calculation.Service.Models
         public int MaxSkus { get; set; }
         
         public bool CanAddSku => Skus.Count < MaxSkus;
+        
+        // Calculate how many different SKUs from this rack are needed by given orders
+        public int GetSkuOverlapCount(List<string> requiredSkus)
+        {
+            return Skus.Count(sku => requiredSkus.Contains(sku));
+        }
     }
 
     public class Station
@@ -86,8 +106,8 @@ namespace Calculation.Service.Models
             .Distinct()
             .ToList();
         
-        // Add StationResults property that was missing
-        public List<RackPresentation> StationResults { get; set; } = new();
+        // Track which racks this station will need
+        public HashSet<int> RequiredRackIds { get; set; } = new();
     }
 
     public class RackPresentation
@@ -97,10 +117,11 @@ namespace Calculation.Service.Models
         public List<string> AvailableSkus { get; set; } = new();
         public int UnitsPicked { get; set; }
         public List<OrderGroup> FulfilledOrders { get; set; } = new();
-        
-        // Add additional properties that might be needed
         public DateTime PresentationTime { get; set; } = DateTime.UtcNow;
         public bool IsCompleted { get; set; }
+        
+        // Track which orders were partially fulfilled
+        public Dictionary<string, int> PartiallyFulfilledOrders { get; set; } = new();
     }
 
     public class HitRateResult
@@ -111,8 +132,6 @@ namespace Calculation.Service.Models
         public int TotalWaves { get; set; }
         public int TotalOrders { get; set; }
         public List<WaveResult> WaveResults { get; set; } = new();
-        
-        // Add calculation metadata
         public DateTime CalculationDateTime { get; set; } = DateTime.UtcNow;
         public TimeSpan CalculationDuration { get; set; }
     }
@@ -125,14 +144,11 @@ namespace Calculation.Service.Models
         public int UnitsPickedInWave { get; set; }
         public int RackPresentationsInWave { get; set; }
         public double WaveHitRate { get; set; }
-        
-        // Add station results for the wave
         public List<StationResult> StationResults { get; set; } = new();
         public int TotalOrdersInWave { get; set; }
         public List<string> UniqueSkusInWave { get; set; } = new();
     }
 
-    // Add StationResult class that was referenced but missing
     public class StationResult
     {
         public int StationId { get; set; }
@@ -142,9 +158,11 @@ namespace Calculation.Service.Models
         public double StationHitRate { get; set; }
         public List<OrderGroup> ProcessedOrders { get; set; } = new();
         public TimeSpan ProcessingTime { get; set; }
+        
+        // Track efficiency metrics
+        public int UnfulfilledOrderCount => ProcessedOrders.Count - RackPresentations.SelectMany(rp => rp.FulfilledOrders).Distinct().Count();
     }
 
-    // Add calculation summary class
     public class CalculationSummary
     {
         public Guid RunId { get; set; }
@@ -158,5 +176,27 @@ namespace Calculation.Service.Models
         public DateTime EndTime { get; set; }
         public TimeSpan TotalProcessingTime { get; set; }
         public List<WaveResult> WaveBreakdown { get; set; } = new();
+        
+        // Add metrics for analysis
+        public double AverageOrdersPerWave { get; set; }
+        public double AverageSkusPerOrder { get; set; }
+        public double AverageUnitsPerRackPresentation => TotalRackPresentations > 0 ? (double)TotalUnits / TotalRackPresentations : 0;
+    }
+
+    // New class for daily hit rate tracking
+    public class DayResult
+    {
+        public DateTime Date { get; set; }
+        public double DailyHitRate { get; set; }
+        public int TotalUnits { get; set; }
+        public int TotalRackPresentations { get; set; }
+        public int WaveCount { get; set; }
+        public int OrderCount { get; set; }
+        public List<WaveResult> WaveResults { get; set; } = new();
+        
+        // Daily efficiency metrics
+        public double AverageUnitsPerWave => WaveCount > 0 ? (double)TotalUnits / WaveCount : 0;
+        public double AverageOrdersPerWave => WaveCount > 0 ? (double)OrderCount / WaveCount : 0;
+        public double AveragePresentationsPerWave => WaveCount > 0 ? (double)TotalRackPresentations / WaveCount : 0;
     }
 }

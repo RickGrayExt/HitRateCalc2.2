@@ -49,26 +49,51 @@ public class StartRunCommandConsumer : IConsumer<StartRunCommand>
         try
         {
             _logger.LogInformation("Starting calculation for RunId: {RunId}", context.Message.RunId);
+            _logger.LogInformation("Parameters - MaxOrders: {MaxOrders}, Stations: {Stations}, WaveDuration: {WaveDuration}hrs, MaxSkus: {MaxSkus}", 
+                context.Message.MaxOrdersPerStation, context.Message.NumberOfStations, 
+                context.Message.WaveDurationHours, context.Message.MaxSkusPerRack);
 
             var orders = LoadDataset(context.Message.DatasetPath);
-            var hitRate = await _calculationService.CalculateHitRateAsync(
+            
+            // Call with corrected parameter order and get daily data
+            var (hitRate, dailyResults) = await _calculationService.CalculateHitRateWithDailyDataAsync(
                 orders, 
                 context.Message.MaxOrdersPerStation,
                 context.Message.NumberOfStations,
+                context.Message.WaveDurationHours,
                 context.Message.MaxSkusPerRack);
+
+            // Convert DayResult to DailyResult for the contract
+            var contractDailyResults = dailyResults.Select(dr => new DailyResult
+            {
+                Date = dr.Date,
+                DailyHitRate = dr.DailyHitRate,
+                TotalUnits = dr.TotalUnits,
+                TotalRackPresentations = dr.TotalRackPresentations,
+                OrderCount = dr.OrderCount,
+                WaveCount = dr.WaveCount
+            }).ToList();
 
             await _bus.Publish(new HitRateCalculated
             {
                 RunId = context.Message.RunId,
-                HitRate = hitRate
+                HitRate = hitRate,
+                DailyResults = contractDailyResults
             });
 
-            _logger.LogInformation("Calculation completed for RunId: {RunId}, HitRate: {HitRate}", context.Message.RunId, hitRate);
+            _logger.LogInformation("Calculation completed for RunId: {RunId}, HitRate: {HitRate}, Days: {DayCount}", 
+                context.Message.RunId, hitRate, dailyResults.Count);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error calculating hit rate for RunId: {RunId}", context.Message.RunId);
-            throw;
+            
+            // Publish error result so orchestrator can respond
+            await _bus.Publish(new HitRateCalculated
+            {
+                RunId = context.Message.RunId,
+                HitRate = -1 // Use -1 to indicate error
+            });
         }
     }
 
@@ -101,6 +126,7 @@ public class OrderMap : ClassMap<Order>
         Map(m => m.OrderPriority).Name("Order_Priority").Optional();
     }
 }
+
 public class NullableIntConverter : DefaultTypeConverter
 {
     public override object ConvertFromString(string text, IReaderRow row, MemberMapData memberMapData)
@@ -128,6 +154,3 @@ public class NullableDecimalConverter : DefaultTypeConverter
         return 0m; // Default to 0 if parsing fails
     }
 }
-
-
-

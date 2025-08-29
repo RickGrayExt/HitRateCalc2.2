@@ -19,9 +19,18 @@ app.MapGet("/health", () => "ok");
 
 app.MapGet("/result/{runId:guid}", (Guid runId) =>
 {
-    if (Program.TryGetResult(runId, out var hitRate))
+    if (Program.TryGetResult(runId, out var result))
     {
-        return Results.Json(new { runId, hitRate, status = "completed" });
+        if (result.HitRate < 0)
+        {
+            return Results.Json(new { runId, status = "error", message = "Calculation failed" });
+        }
+        return Results.Json(new { 
+            runId, 
+            hitRate = result.HitRate, 
+            status = "completed",
+            dailyResults = result.DailyResults
+        });
     }
     return Results.Json(new { runId, status = "processing" });
 });
@@ -39,25 +48,39 @@ public class HitRateCalculatedConsumer : IConsumer<HitRateCalculated>
 
     public Task Consume(ConsumeContext<HitRateCalculated> context)
     {
-        _logger.LogInformation("Received hit rate calculation result: RunId={RunId}, HitRate={HitRate}", 
-            context.Message.RunId, context.Message.HitRate);
+        _logger.LogInformation("Received hit rate calculation result: RunId={RunId}, HitRate={HitRate}, DailyResults={DailyCount}", 
+            context.Message.RunId, context.Message.HitRate, context.Message.DailyResults?.Count ?? 0);
 
-        Program.StoreResult(context.Message.RunId, context.Message.HitRate);
+        Program.StoreResult(context.Message.RunId, context.Message);
         return Task.CompletedTask;
     }
 }
 
 public static partial class Program
 {
-    private static readonly Dictionary<Guid, double> _results = new();
+    private static readonly Dictionary<Guid, (HitRateCalculated result, DateTime timestamp)> _results = new();
 
-    public static void StoreResult(Guid runId, double hitRate)
+    public static void StoreResult(Guid runId, HitRateCalculated result)
     {
-        _results[runId] = hitRate;
+        _results[runId] = (result, DateTime.UtcNow);
+        
+        // Clean up old results (older than 1 hour)
+        var cutoff = DateTime.UtcNow.AddHours(-1);
+        var keysToRemove = _results.Where(kvp => kvp.Value.timestamp < cutoff).Select(kvp => kvp.Key).ToList();
+        foreach (var key in keysToRemove)
+        {
+            _results.Remove(key);
+        }
     }
 
-    public static bool TryGetResult(Guid runId, out double hitRate)
+    public static bool TryGetResult(Guid runId, out HitRateCalculated result)
     {
-        return _results.TryGetValue(runId, out hitRate);
+        if (_results.TryGetValue(runId, out var stored))
+        {
+            result = stored.result;
+            return true;
+        }
+        result = null!;
+        return false;
     }
 }
