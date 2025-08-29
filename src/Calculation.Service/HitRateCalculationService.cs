@@ -102,13 +102,23 @@ namespace Calculation.Service.Services
 
         private List<OrderGroup> CreateOrderGroups(List<Order> orders)
         {
+            // Normalize time to wave buckets (e.g., 2-hour windows)
             return orders
-                .GroupBy(o => o.GetOrderId())
+                .GroupBy(o => new
+                {
+                    o.CustomerId,
+                    TimeBucket = new DateTime(
+                        o.GetOrderDateTime().Year,
+                        o.GetOrderDateTime().Month,
+                        o.GetOrderDateTime().Day,
+                        o.GetOrderDateTime().Hour - (o.GetOrderDateTime().Hour % 2),
+                        0, 0)
+                })
                 .Select(g => new OrderGroup
                 {
-                    OrderId = g.Key,
-                    CustomerId = g.First().CustomerId,
-                    OrderDateTime = g.First().GetOrderDateTime(),
+                    OrderId = Guid.NewGuid().ToString(), // Generate synthetic ID for the group
+                    CustomerId = g.Key.CustomerId,
+                    OrderDateTime = g.Min(o => o.GetOrderDateTime()), // Earliest time in group
                     OrderLines = g.Select(o => new OrderLine
                     {
                         Sku = o.Product,
@@ -258,23 +268,46 @@ namespace Calculation.Service.Services
 
         private void AssignOrdersToStations(List<OrderGroup> orderGroups, List<Station> stations)
         {
+            // Gather all SKUs available across racks (already created before this call)
+            var allRackSkus = stations
+                .SelectMany(s => s.StationResults ?? new List<RackPresentation>())
+                .SelectMany(rp => rp.AvailableSkus)
+                .Distinct()
+                .ToList();
+
             foreach (var order in orderGroups)
             {
-                var station = stations.FirstOrDefault(s => s.CanTakeOrder);
-                if (station != null)
+                var orderSkus = order.UniqueSkus;
+
+                // Score stations by SKU overlap
+                var bestStation = stations
+                    .Where(s => s.CanTakeOrder)
+                    .Select(s => new
+                    {
+                        Station = s,
+                        OverlapScore = (s.StationResults ?? new List<RackPresentation>())
+                            .SelectMany(rp => rp.AvailableSkus)
+                            .Intersect(orderSkus)
+                            .Count()
+                    })
+                    .OrderByDescending(x => x.OverlapScore)
+                    .ThenBy(x => x.Station.AssignedOrders.Count)
+                    .Select(x => x.Station)
+                    .FirstOrDefault();
+
+                if (bestStation != null)
                 {
-                    station.AssignedOrders.Add(order);
+                    bestStation.AssignedOrders.Add(order);
                 }
                 else
                 {
-                    // If all stations are full, assign to the station with the least orders
-                    var leastBusyStation = stations.OrderBy(s => s.AssignedOrders.Count).First();
-                    leastBusyStation.AssignedOrders.Add(order);
-                    _logger.LogWarning("All stations at capacity, assigning order {OrderId} to station {StationId} with {OrderCount} orders", 
-                        order.OrderId, leastBusyStation.StationId, leastBusyStation.AssignedOrders.Count);
+                    var fallbackStation = stations.OrderBy(s => s.AssignedOrders.Count).First();
+                    fallbackStation.AssignedOrders.Add(order);
+                    _logger.LogWarning("Fallback: assigned order {OrderId} to station {StationId}", order.OrderId, fallbackStation.StationId);
                 }
             }
         }
+
 
         private List<RackPresentation> ProcessStation(Station station, List<Rack> racks)
         {
